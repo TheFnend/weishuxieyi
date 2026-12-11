@@ -36,6 +36,7 @@ THRESH_CARD_FACE = 0.63     # 牌库诗怀雅立绘核心区二次校验阈值
 THRESH_CARD_NAME = 0.62     # 牌库诗怀雅底部名字备用校验阈值
 THRESH_REFRESH = 0.70       # 刷新按钮阈值
 THRESH_BENCH_CHAR = 0.56    # 备战席诗怀雅小人核心区阈值（兼容待机动画和光柱）
+THRESH_BENCH_DRAG = 0.50    # 拖动金币过程中重新定位诗怀雅的阈值（兼容拖拽视角/特效变化）
 THRESH_COIN = 0.65          # 金币（发光/普通）通用识别阈值
 THRESH_SELL = 0.72          # 出售按钮阈值
 
@@ -43,7 +44,8 @@ THRESH_SELL = 0.72          # 出售按钮阈值
 ROI_SHOP = (0.04, 0.66, 0.94, 1.00)     # 底部牌库商店区域（适当放宽防止侧边/底栏偏移漏卡）
 ROI_REFRESH = (0.76, 0.54, 1.00, 0.80)  # 右侧刷新按钮区域
 ROI_EQUIP = (0.30, 0.49, 0.79, 0.67)    # 备战席上方装备栏区域（金币区）
-ROI_BENCH = (0.06, 0.54, 0.84, 0.77)    # 备战席区域
+ROI_BENCH = (0.06, 0.54, 0.84, 0.77)    # 备战席区域（静止态）
+ROI_BENCH_DRAG = (0.02, 0.42, 0.96, 0.94)  # 拖动金币时备战席扩大的安全搜索区域（兼容画面收起/展开位移）
 ROI_FULL = (0.00, 0.00, 1.00, 1.00)     # 全窗口区域（用于寻找弹出位置不固定的出售按钮）
 
 # 动作延迟参数（秒），针对安卓模拟器操作手感调优
@@ -52,7 +54,8 @@ DELAY_AFTER_REFRESH = 0.40      # 点击刷新后等待牌面展开
 DELAY_DOUBLE_CLICK = 0.09       # 双击两次点击之间的间隔
 DELAY_AFTER_BUY_CHECK = 0.45    # 双击购买后检查牌位是否变空的等待时间
 DELAY_COIN_SYNTHESIS = 0.60     # 确认买入后额外等待金币掉落与 2 合 1 发光合成动画
-DELAY_AFTER_DRAG = 0.28         # 拖完一个金币后等待其被吸收/装备栏更新
+DELAY_DRAG_SETTLE = 0.25        # 按住金币轻移触发拖拽后，等待游戏画面变动完成
+DELAY_AFTER_DRAG = 0.45         # 拖完松手后等待界面从拖拽态恢复正常及金币吸收完成
 DELAY_AFTER_CLICK_CHAR = 0.35   # 单击备战席诗怀雅后等待出售按钮弹出
 DELAY_AFTER_SELL = 0.45         # 点击出售按钮后等待卖出结算完成
 # ====================================================
@@ -488,6 +491,31 @@ class ImageMatcher:
             return core_res
         return self._match_best(frame, self.get_tpl("char"), ROI_BENCH, THRESH_BENCH_CHAR)
 
+    def find_bench_shihuaiya_while_dragging(self, frame: np.ndarray) -> MatchResult:
+        """
+        在“按住金币拖动导致画面变动”状态下，扩大备战席区域并多尺度实时重定位诗怀雅。
+        先匹配当前倍率的核心主体，未命中时再试探拖拽变焦常见微调倍率。
+        """
+        scales = [self.active_scale]
+        for factor in (1.08, 0.92, 1.15, 0.85):
+            scales.append(self.active_scale * factor)
+
+        best_res = MatchResult(False, 0.0, 0, 0, (0, 0, 0, 0))
+        for s in scales:
+            core_res = self._match_best(frame, self.get_tpl("char_core", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
+            if core_res.found:
+                return core_res
+            if core_res.score > best_res.score:
+                best_res = core_res
+
+            full_res = self._match_best(frame, self.get_tpl("char", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
+            if full_res.found:
+                return full_res
+            if full_res.score > best_res.score:
+                best_res = full_res
+
+        return best_res
+
     def find_all_coins(self, frame: np.ndarray) -> List[MatchResult]:
         """
         在装备栏区域同时查找“发光金币”与“普通金币”，
@@ -566,18 +594,60 @@ class GameController:
         self.monitor.sleep(DELAY_DOUBLE_CLICK)
         pyautogui.click(button="left")
 
-    def drag(self, src_x: int, src_y: int, dst_x: int, dst_y: int) -> None:
-        """将装备栏金币平滑拖拽到备战席诗怀雅身上并松开"""
+    def drag_to_dynamic_target(
+        self,
+        src_x: int,
+        src_y: int,
+        matcher: "ImageMatcher",
+        fallback_dst: Tuple[int, int],
+    ) -> Tuple[int, int]:
+        """
+        按住金币并轻移触发拖拽画面变动，在拖动状态下实时截屏重新定位备战席诗怀雅，
+        再将其平滑拖入目标位置并松开（全程保障异常时安全释放左键）。
+        """
         self.monitor.check()
         sx1, sy1 = self._to_screen(src_x, src_y)
-        sx2, sy2 = self._to_screen(dst_x, dst_y)
+        # 按住后先向上轻移一小段，既触发游戏的拖拽态切换又避开遮挡下方备战席
+        hold_y = max(self.win_top + 36, sy1 - 18)
 
-        pyautogui.moveTo(sx1, sy1, duration=0.06)
-        pyautogui.mouseDown(button="left")
-        self.monitor.sleep(0.08)
-        pyautogui.moveTo(sx2, sy2, duration=0.25)
-        self.monitor.sleep(0.05)
-        pyautogui.mouseUp(button="left")
+        dst_x, dst_y = fallback_dst
+        mouse_pressed = False
+        try:
+            pyautogui.moveTo(sx1, sy1, duration=0.06)
+            pyautogui.mouseDown(button="left")
+            mouse_pressed = True
+
+            pyautogui.moveTo(sx1, hold_y, duration=0.07)
+            self.monitor.sleep(DELAY_DRAG_SETTLE)
+
+            # 保持按住状态，连续采样最多 4 帧寻找变位后的诗怀雅
+            located: Optional[MatchResult] = None
+            for _ in range(4):
+                drag_frame = self.capture_window()
+                res = matcher.find_bench_shihuaiya_while_dragging(drag_frame)
+                if res.found:
+                    located = res
+                    break
+                self.monitor.sleep(0.08)
+
+            if located is not None and located.found:
+                dst_x, dst_y = located.center_x, located.center_y
+                dx, dy = dst_x - fallback_dst[0], dst_y - fallback_dst[1]
+                print(
+                    f"    [重定位] 拖动状态识别到诗怀雅新位置: ({dst_x}, {dst_y}) "
+                    f"| 置信度={located.score:.3f} | 位移=({dx:+d}, {dy:+d})"
+                )
+            else:
+                print(f"    [重定位] 拖动中未检出新坐标，回退使用拖前位置: ({dst_x}, {dst_y})")
+
+            sx2, sy2 = self._to_screen(dst_x, dst_y)
+            pyautogui.moveTo(sx2, sy2, duration=0.22)
+            self.monitor.sleep(0.06)
+        finally:
+            if mouse_pressed:
+                pyautogui.mouseUp(button="left")
+
+        return dst_x, dst_y
 
 
 def run_automation(base_dir: str, cycles: int) -> None:
@@ -702,24 +772,32 @@ def run_automation(base_dir: str, cycles: int) -> None:
                     stagnant_count = 0
                 last_coin_pos = cur_pos
 
-                # 动态更新一次诗怀雅坐标（若当前帧识别不到则沿用上次确认的坐标）
-                latest_char = matcher.find_bench_shihuaiya(frame)
-                dst_x = latest_char.center_x if latest_char.found else char_res.center_x
-                dst_y = latest_char.center_y if latest_char.found else char_res.center_y
-
                 drag_count += 1
                 print(
                     f"  [拖金币] 第 {drag_count} 次（剩余可见={len(coins)}）："
-                    f"({target_coin.center_x}, {target_coin.center_y}) -> ({dst_x}, {dst_y}) | 得分={target_coin.score:.3f}"
+                    f"拾取 ({target_coin.center_x}, {target_coin.center_y}) | 得分={target_coin.score:.3f}"
                 )
-                ctrl.drag(target_coin.center_x, target_coin.center_y, dst_x, dst_y)
+                ctrl.drag_to_dynamic_target(
+                    target_coin.center_x,
+                    target_coin.center_y,
+                    matcher,
+                    (char_res.center_x, char_res.center_y),
+                )
                 monitor.sleep(DELAY_AFTER_DRAG)
 
             # -------- 阶段 4：单击诗怀雅并点击“出售”按钮卖出 --------
-            frame = ctrl.capture_window()
-            latest_char = matcher.find_bench_shihuaiya(frame)
-            sell_target_x = latest_char.center_x if latest_char.found else char_res.center_x
-            sell_target_y = latest_char.center_y if latest_char.found else char_res.center_y
+            # 拖拽松手后画面可能刚复位，短轮询刷新静止态下诗怀雅的准确坐标
+            latest_char: Optional[MatchResult] = None
+            for _ in range(5):
+                frame = ctrl.capture_window()
+                res = matcher.find_bench_shihuaiya(frame)
+                if res.found:
+                    latest_char = res
+                    break
+                monitor.sleep(0.15)
+
+            sell_target_x = latest_char.center_x if latest_char is not None else char_res.center_x
+            sell_target_y = latest_char.center_y if latest_char is not None else char_res.center_y
 
             # 若拖完金币后场上已弹出出售按钮则直接点击，否则单击诗怀雅唤出
             sell_btn: Optional[MatchResult] = matcher.find_sell_button(frame)
