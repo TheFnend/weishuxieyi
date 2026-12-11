@@ -3,4 +3,5 @@ __pycache__/
 .venv/
 venv/
 debug_preview.png
+live_debug.png
 local_images/

@@ -30,18 +30,20 @@ STOP_HOTKEY = keyboard.Key.f12
 REF_WINDOW_SIZE = (833, 491)
 
 # 模板匹配阈值（取值 0~1，越高越严格）
-THRESH_CARD = 0.72          # 牌库诗怀雅整卡阈值
-THRESH_CARD_NAME = 0.75     # 牌库诗怀雅底部名字区域二次校验阈值（防空弦等干扰）
+THRESH_CARD = 0.66          # 牌库诗怀雅整卡阈值（放宽以兼容跨设备抗锯齿/微缩放差异）
+THRESH_CARD_HIGH = 0.78     # 整卡极高置信度直通阈值
+THRESH_CARD_FACE = 0.63     # 牌库诗怀雅立绘核心区二次校验阈值
+THRESH_CARD_NAME = 0.62     # 牌库诗怀雅底部名字备用校验阈值
 THRESH_REFRESH = 0.70       # 刷新按钮阈值
 THRESH_BENCH_CHAR = 0.56    # 备战席诗怀雅小人核心区阈值（兼容待机动画和光柱）
 THRESH_COIN = 0.65          # 金币（发光/普通）通用识别阈值
 THRESH_SELL = 0.72          # 出售按钮阈值
 
 # 归一化搜索区域 ROI：(x_min, y_min, x_max, y_max)，均相对于游戏窗口宽高
-ROI_SHOP = (0.08, 0.70, 0.90, 1.00)     # 底部牌库商店区域
-ROI_REFRESH = (0.78, 0.55, 1.00, 0.78)  # 右侧刷新按钮区域
-ROI_EQUIP = (0.32, 0.50, 0.78, 0.66)    # 备战席上方装备栏区域（金币区）
-ROI_BENCH = (0.08, 0.55, 0.83, 0.76)    # 备战席区域
+ROI_SHOP = (0.04, 0.66, 0.94, 1.00)     # 底部牌库商店区域（适当放宽防止侧边/底栏偏移漏卡）
+ROI_REFRESH = (0.76, 0.54, 1.00, 0.80)  # 右侧刷新按钮区域
+ROI_EQUIP = (0.30, 0.49, 0.79, 0.67)    # 备战席上方装备栏区域（金币区）
+ROI_BENCH = (0.06, 0.54, 0.84, 0.77)    # 备战席区域
 ROI_FULL = (0.00, 0.00, 1.00, 1.00)     # 全窗口区域（用于寻找弹出位置不固定的出售按钮）
 
 # 动作延迟参数（秒），针对安卓模拟器操作手感调优
@@ -155,31 +157,36 @@ def get_window_visible_rect(hwnd: int) -> Tuple[int, int, int, int]:
 
 
 def locate_region_by_refresh_vision(matcher: "ImageMatcher") -> Optional[Tuple[int, int, int, int]]:
-    """兜底方案：在全屏截图中定位刷新按钮，反推 833x491 游戏区域坐标"""
+    """兜底方案：在全屏截图中定位刷新按钮（支持常见倍率），反推游戏区域坐标"""
     pil_full = pyautogui.screenshot()
     full_bgr = cv2.cvtColor(np.array(pil_full), cv2.COLOR_RGB2BGR)
     fh, fw = full_bgr.shape[:2]
 
-    # 基准截图中 shuaxin.png 左上角在 (728, 300)，下半部分最佳匹配在 (728, 315)
-    for tpl, ref_x, ref_y in (
-        (matcher.tpl_refresh, 728, 300),
-        (matcher.tpl_refresh_bottom, 728, 315),
-    ):
-        th, tw = tpl.shape[:2]
-        if fh < th or fw < tw:
-            continue
-        res = cv2.matchTemplate(full_bgr, tpl, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val >= 0.75:
-            win_x = max(0, int(max_loc[0]) - ref_x)
-            win_y = max(0, int(max_loc[1]) - ref_y)
-            win_w = min(REF_WINDOW_SIZE[0], fw - win_x)
-            win_h = min(REF_WINDOW_SIZE[1], fh - win_y)
-            print(
-                f"[窗口] 通过屏幕视觉定位到游戏区域（刷新按钮置信度={max_val:.3f}）: "
-                f"位置=({win_x}, {win_y}) 尺寸={win_w}x{win_h}"
-            )
-            return win_x, win_y, win_w, win_h
+    best_hit: Optional[Tuple[float, float, int, int, int, int]] = None
+    # 基准截图中 shuaxin.png 左上角在 (728, 300)，下半部分在 (728, 315)
+    for s in (1.0, 1.25, 1.5, 0.8, 1.75):
+        for tpl_key, ref_x, ref_y in (("refresh", 728, 300), ("refresh_bottom", 728, 315)):
+            tpl = matcher.get_tpl(tpl_key, s)
+            th, tw = tpl.shape[:2]
+            if fh < th or fw < tw:
+                continue
+            res = cv2.matchTemplate(full_bgr, tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            if max_val >= 0.78 and (best_hit is None or max_val > best_hit[0]):
+                best_hit = (max_val, s, int(max_loc[0]), int(max_loc[1]), ref_x, ref_y)
+
+    if best_hit is not None:
+        max_val, s, mx, my, rx, ry = best_hit
+        win_x = max(0, int(round(mx - rx * s)))
+        win_y = max(0, int(round(my - ry * s)))
+        win_w = min(int(round(REF_WINDOW_SIZE[0] * s)), fw - win_x)
+        win_h = min(int(round(REF_WINDOW_SIZE[1] * s)), fh - win_y)
+        matcher.active_scale = s
+        print(
+            f"[窗口] 通过屏幕视觉定位到游戏区域（置信度={max_val:.3f}, 估算倍率={s:.2f}）: "
+            f"位置=({win_x}, {win_y}) 尺寸={win_w}x{win_h}"
+        )
+        return win_x, win_y, win_w, win_h
     return None
 
 
@@ -222,14 +229,7 @@ def find_emulator_window(matcher: "ImageMatcher") -> Tuple[int, Tuple[int, int, 
         rect = get_window_visible_rect(hwnd)
 
     print(f"[窗口] 已锁定目标窗口: '{title}' | 位置=({rect[0]}, {rect[1]}) 尺寸={rect[2]}x{rect[3]}")
-    diff_w = abs(rect[2] - REF_WINDOW_SIZE[0])
-    diff_h = abs(rect[3] - REF_WINDOW_SIZE[1])
-    if diff_w > 25 or diff_h > 25:
-        print(
-            f"[警告] 当前窗口尺寸 {rect[2]}x{rect[3]} 与截图基准 {REF_WINDOW_SIZE[0]}x{REF_WINDOW_SIZE[1]} "
-            f"差异较大，若识别失败请把模拟器窗口调回原截图大小！"
-        )
-
+    matcher.calibrate_scale(rect[2], rect[3])
     return hwnd, rect
 
 
@@ -245,37 +245,97 @@ def activate_window(hwnd: int) -> None:
 
 
 class ImageMatcher:
-    """图像识别核心引擎：负责加载模板、区域裁剪及多特征防误判匹配"""
+    """图像识别核心引擎：负责加载模板、自适应缩放、区域裁剪及多特征防误判匹配"""
 
     def __init__(self, base_dir: str) -> None:
         self.base_dir = base_dir
-        self.tpl_card = self._load_tpl("shihuaiya.png")
-        self.tpl_refresh = self._load_tpl("shuaxin.png")
-        self.tpl_char = self._load_tpl("shihuaiya1.png")
-        self.tpl_coin_glow = self._load_tpl("faguangjinbi.png")
-        self.tpl_coin_normal = self._load_tpl("putongjinbi.png")
-        self.tpl_sell = self._load_tpl("chushou.png")
+        self.has_custom_images = False
+        self.active_scale = 1.0
+        self._scaled_cache: Dict[Tuple[str, float], np.ndarray] = {}
+        self.last_card_debug: str = ""
 
-        # 构建局部关键特征子模板，大幅提升复杂背景/动态角标下的识别稳定性
-        # 1) 刷新按钮下半部分（裁掉顶部 FREE xN 角标，避免次数变化影响匹配）
-        rh, rw = self.tpl_refresh.shape[:2]
-        self.tpl_refresh_bottom = self.tpl_refresh[min(14, rh // 2):, :]
+        tpl_card = self._load_tpl("shihuaiya.png")
+        tpl_refresh = self._load_tpl("shuaxin.png")
+        tpl_char = self._load_tpl("shihuaiya1.png")
+        tpl_coin_glow = self._load_tpl("faguangjinbi.png")
+        tpl_coin_normal = self._load_tpl("putongjinbi.png")
+        tpl_sell = self._load_tpl("chushou.png")
 
-        # 2) 诗怀雅卡牌底部文字区域“诗怀雅”（彻底排除与空弦等黄色头发干员的混淆）
-        ch, cw = self.tpl_card.shape[:2]
-        self.tpl_card_name = self.tpl_card[int(ch * 0.82):int(ch * 0.97), int(cw * 0.20):int(cw * 0.74)]
+        # 构建局部关键特征子模板，提升跨设备渲染/抗锯齿/动态角标下的识别稳定性
+        rh, rw = tpl_refresh.shape[:2]
+        tpl_refresh_bottom = tpl_refresh[min(14, rh // 2):, :]
 
-        # 3) 备战席 Q 版诗怀雅核心主体区域（裁掉外围木地板，增强抗特效与呼吸动画能力）
-        bh, bw = self.tpl_char.shape[:2]
-        self.tpl_char_core = self.tpl_char[4:max(5, bh - 8), 6:max(7, bw - 6)]
+        ch, cw = tpl_card.shape[:2]
+        # 诗怀雅右上角立绘核心脸部（排除高光背景、顶部费率变化及底字模糊影响）
+        tpl_card_face = tpl_card[int(ch * 0.12):int(ch * 0.61), int(cw * 0.47):int(cw * 0.97)]
+        # 诗怀雅卡牌底部名字区“诗怀雅”
+        tpl_card_name = tpl_card[int(ch * 0.82):int(ch * 0.97), int(cw * 0.20):int(cw * 0.74)]
+
+        bh, bw = tpl_char.shape[:2]
+        # 备战席 Q 版诗怀雅核心主体区域（裁掉外围木地板）
+        tpl_char_core = tpl_char[4:max(5, bh - 8), 6:max(7, bw - 6)]
+
+        self._base_tpls: Dict[str, np.ndarray] = {
+            "card": tpl_card,
+            "card_face": tpl_card_face,
+            "card_name": tpl_card_name,
+            "refresh": tpl_refresh,
+            "refresh_bottom": tpl_refresh_bottom,
+            "char": tpl_char,
+            "char_core": tpl_char_core,
+            "coin_glow": tpl_coin_glow,
+            "coin_normal": tpl_coin_normal,
+            "sell": tpl_sell,
+        }
 
     def _load_tpl(self, filename: str) -> np.ndarray:
         """优先从 local_images 目录加载自定义模板，方便多设备同步代码时不覆盖各自截图"""
         custom_path = os.path.join(self.base_dir, "local_images", filename)
         if os.path.exists(custom_path):
+            self.has_custom_images = True
             print(f"[模板] 使用本地自定义截图: local_images/{filename}")
             return imread_unicode(custom_path)
         return imread_unicode(os.path.join(self.base_dir, filename))
+
+    def calibrate_scale(self, win_width: int, win_height: int) -> None:
+        """根据实际游戏窗口尺寸自动计算模板缩放比例（若已使用 local_images 则固定 1.0）"""
+        if self.has_custom_images:
+            self.active_scale = 1.0
+            return
+
+        if abs(win_width - REF_WINDOW_SIZE[0]) <= 12 and abs(win_height - REF_WINDOW_SIZE[1]) <= 12:
+            self.active_scale = 1.0
+            return
+
+        # 扣除大约 32px 的顶部标题栏，计算游戏画面内容区域缩放比例
+        scale_h = max(0.4, (win_height - 32) / float(REF_WINDOW_SIZE[1] - 32))
+        scale_w = max(0.4, win_width / float(REF_WINDOW_SIZE[0]))
+        if abs(scale_h - scale_w) <= 0.08:
+            self.active_scale = (scale_h + scale_w) / 2.0
+        else:
+            # 若侧边栏较宽导致宽高比变化，优先采用高度比例（桌面模拟器工具栏多在侧边）
+            self.active_scale = scale_h
+
+        print(
+            f"[缩放] 检测到窗口尺寸 {win_width}x{win_height} 与基准 {REF_WINDOW_SIZE[0]}x{REF_WINDOW_SIZE[1]} 不同，"
+            f"已自动启用自适应缩放倍率 scale={self.active_scale:.3f}"
+        )
+
+    def get_tpl(self, key: str, scale: Optional[float] = None) -> np.ndarray:
+        """按指定缩放倍率获取模板并缓存结果"""
+        s = self.active_scale if scale is None else scale
+        s_key = round(s, 3)
+        if abs(s_key - 1.0) < 0.015:
+            return self._base_tpls[key]
+
+        cache_key = (key, s_key)
+        if cache_key not in self._scaled_cache:
+            base = self._base_tpls[key]
+            nw = max(4, int(round(base.shape[1] * s_key)))
+            nh = max(4, int(round(base.shape[0] * s_key)))
+            interp = cv2.INTER_AREA if s_key < 1.0 else cv2.INTER_CUBIC
+            self._scaled_cache[cache_key] = cv2.resize(base, (nw, nh), interpolation=interp)
+        return self._scaled_cache[cache_key]
 
     @staticmethod
     def _crop_roi(frame: np.ndarray, roi_norm: Tuple[float, float, float, float]) -> Tuple[np.ndarray, int, int]:
@@ -308,67 +368,125 @@ class ImageMatcher:
         cy = y + th // 2
         return MatchResult(bool(max_val >= threshold), float(max_val), cx, cy, (x, y, tw, th))
 
-    def find_shop_shihuaiya(self, frame: np.ndarray) -> MatchResult:
-        """
-        在牌库区域寻找诗怀雅卡牌。
-        采用双保险校验：整卡匹配 >= THRESH_CARD 且卡牌底部“诗怀雅”文字区匹配 >= THRESH_CARD_NAME。
-        """
-        card_res = self._match_best(frame, self.tpl_card, ROI_SHOP, THRESH_CARD)
-        if not card_res.found:
-            return card_res
-
-        # 从命中的整卡区域内做文字二次校验，防止相似度较高的其他干员误触发
+    def _eval_shop_card_at_scale(self, frame: np.ndarray, scale: float) -> Tuple[MatchResult, float, float]:
+        """在单一缩放倍率下执行牌库诗怀雅的双特征校验，返回 (匹配结果, 立绘分, 名字分)"""
+        card_res = self._match_best(frame, self.get_tpl("card", scale), ROI_SHOP, THRESH_CARD)
         x, y, w, h = card_res.box
-        pad = 6
+        pad = max(6, int(8 * scale))
         fx1 = max(0, x - pad)
         fy1 = max(0, y - pad)
         fx2 = min(frame.shape[1], x + w + pad)
         fy2 = min(frame.shape[0], y + h + pad)
         card_patch = frame[fy1:fy2, fx1:fx2]
 
-        nh, nw = self.tpl_card_name.shape[:2]
-        if card_patch.shape[0] >= nh and card_patch.shape[1] >= nw:
-            name_res = cv2.matchTemplate(card_patch, self.tpl_card_name, cv2.TM_CCOEFF_NORMED)
-            _, name_score, _, _ = cv2.minMaxLoc(name_res)
-            if name_score < THRESH_CARD_NAME:
-                return MatchResult(False, float(min(card_res.score, name_score)), 0, 0, (0, 0, 0, 0))
+        face_score = 0.0
+        name_score = 0.0
+        tpl_face = self.get_tpl("card_face", scale)
+        tpl_name = self.get_tpl("card_name", scale)
 
-        return card_res
+        if card_patch.shape[0] >= tpl_face.shape[0] and card_patch.shape[1] >= tpl_face.shape[1]:
+            _, face_score, _, _ = cv2.minMaxLoc(cv2.matchTemplate(card_patch, tpl_face, cv2.TM_CCOEFF_NORMED))
+        if card_patch.shape[0] >= tpl_name.shape[0] and card_patch.shape[1] >= tpl_name.shape[1]:
+            _, name_score, _, _ = cv2.minMaxLoc(cv2.matchTemplate(card_patch, tpl_name, cv2.TM_CCOEFF_NORMED))
+
+        # 判据：整卡极高分直通；或整卡达到 THRESH_CARD 且（立绘核心达标 或 名字区达标）
+        passed = False
+        if card_res.found:
+            if card_res.score >= THRESH_CARD_HIGH or face_score >= THRESH_CARD_FACE or name_score >= THRESH_CARD_NAME:
+                passed = True
+
+        result = MatchResult(
+            passed,
+            card_res.score,
+            card_res.center_x,
+            card_res.center_y,
+            card_res.box,
+        )
+        return result, float(face_score), float(name_score)
+
+    def find_shop_shihuaiya(self, frame: np.ndarray) -> MatchResult:
+        """
+        在牌库区域寻找诗怀雅卡牌。
+        支持当前尺度优先匹配 + 跨设备微调倍率自动校准（防止窗口边界/侧边栏轻微缩放导致漏买）。
+        """
+        scales = [self.active_scale]
+        if not self.has_custom_images:
+            for factor in (0.94, 1.06, 0.88, 1.12):
+                scales.append(self.active_scale * factor)
+
+        best_fail: Optional[Tuple[MatchResult, float, float]] = None
+        for idx, s in enumerate(scales):
+            res, f_score, n_score = self._eval_shop_card_at_scale(frame, s)
+            if res.found:
+                if idx > 0:
+                    print(f"  [校准] 牌库匹配触发倍率微调：{self.active_scale:.3f} -> {s:.3f}")
+                    self.active_scale = s
+                self.last_card_debug = f"整卡={res.score:.3f}, 立绘={f_score:.3f}, 名字={n_score:.3f}, 倍率={s:.2f}"
+                return res
+
+            if best_fail is None or res.score > best_fail[0].score:
+                best_fail = (res, f_score, n_score)
+
+            # 如果主倍率最高分都远低于 0.48（说明根本没有相似干员，纯刷新的普通回合），没必要多尺度重扫
+            if idx == 0 and res.score < 0.45:
+                break
+
+        fail_res, f_score, n_score = best_fail  # type: ignore[misc]
+        self.last_card_debug = (
+            f"整卡={fail_res.score:.3f}, 立绘={f_score:.3f}, 名字={n_score:.3f}, 倍率={self.active_scale:.2f}"
+        )
+        return fail_res
 
     def is_card_still_at(self, frame: np.ndarray, box: Tuple[int, int, int, int]) -> bool:
         """检查刚才点击的牌库卡位是否依然存在诗怀雅（用于判断双击购买是否成功）"""
         x, y, w, h = box
-        pad = 10
+        pad = max(10, int(10 * self.active_scale))
         x1 = max(0, x - pad)
         y1 = max(0, y - pad)
         x2 = min(frame.shape[1], x + w + pad)
         y2 = min(frame.shape[0], y + h + pad)
         patch = frame[y1:y2, x1:x2]
-        th, tw = self.tpl_card.shape[:2]
+        tpl_card = self.get_tpl("card")
+        th, tw = tpl_card.shape[:2]
         if patch.shape[0] < th or patch.shape[1] < tw:
             return False
-        res = cv2.matchTemplate(patch, self.tpl_card, cv2.TM_CCOEFF_NORMED)
+        res = cv2.matchTemplate(patch, tpl_card, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, _ = cv2.minMaxLoc(res)
         return max_val >= THRESH_CARD
 
     def find_refresh_button(self, frame: np.ndarray) -> MatchResult:
-        """查找刷新按钮：优先整图匹配，若角标数字变化则回退匹配下半部分纯按钮区"""
-        full_res = self._match_best(frame, self.tpl_refresh, ROI_REFRESH, THRESH_REFRESH)
-        if full_res.found:
-            # 将点击点略微下移至按钮文字中心（避开顶部 FREE 标签区域）
-            x, y, w, h = full_res.box
-            return MatchResult(True, full_res.score, x + w // 2, y + int(h * 0.68), full_res.box)
+        """查找刷新按钮：优先当前倍率整图匹配，其次下半部纯按钮区，再其次微调倍率"""
+        scales = [self.active_scale]
+        if not self.has_custom_images:
+            scales.extend([self.active_scale * 0.94, self.active_scale * 1.06])
 
-        bottom_res = self._match_best(frame, self.tpl_refresh_bottom, ROI_REFRESH, THRESH_REFRESH)
-        return bottom_res
+        best_res = MatchResult(False, 0.0, 0, 0, (0, 0, 0, 0))
+        for idx, s in enumerate(scales):
+            full_res = self._match_best(frame, self.get_tpl("refresh", s), ROI_REFRESH, THRESH_REFRESH)
+            if full_res.found:
+                if idx > 0:
+                    self.active_scale = s
+                x, y, w, h = full_res.box
+                return MatchResult(True, full_res.score, x + w // 2, y + int(h * 0.68), full_res.box)
+
+            bottom_res = self._match_best(frame, self.get_tpl("refresh_bottom", s), ROI_REFRESH, THRESH_REFRESH)
+            if bottom_res.found:
+                if idx > 0:
+                    self.active_scale = s
+                return bottom_res
+
+            best_candidate = full_res if full_res.score >= bottom_res.score else bottom_res
+            if best_candidate.score > best_res.score:
+                best_res = best_candidate
+
+        return best_res
 
     def find_bench_shihuaiya(self, frame: np.ndarray) -> MatchResult:
         """在备战席区域查找诗怀雅 Q 版小人（使用主体核心区域提升抗动画干扰能力）"""
-        core_res = self._match_best(frame, self.tpl_char_core, ROI_BENCH, THRESH_BENCH_CHAR)
+        core_res = self._match_best(frame, self.get_tpl("char_core"), ROI_BENCH, THRESH_BENCH_CHAR)
         if core_res.found:
             return core_res
-        # 若核心匹配接近阈值，补做一次全图比对兜底
-        return self._match_best(frame, self.tpl_char, ROI_BENCH, THRESH_BENCH_CHAR)
+        return self._match_best(frame, self.get_tpl("char"), ROI_BENCH, THRESH_BENCH_CHAR)
 
     def find_all_coins(self, frame: np.ndarray) -> List[MatchResult]:
         """
@@ -377,8 +495,10 @@ class ImageMatcher:
         """
         roi, ox, oy = self._crop_roi(frame, ROI_EQUIP)
         candidates: List[MatchResult] = []
+        min_dist = max(18, int(25 * self.active_scale))
 
-        for tpl in (self.tpl_coin_glow, self.tpl_coin_normal):
+        for key in ("coin_glow", "coin_normal"):
+            tpl = self.get_tpl(key)
             th, tw = tpl.shape[:2]
             if roi.shape[0] < th or roi.shape[1] < tw:
                 continue
@@ -392,12 +512,12 @@ class ImageMatcher:
                     MatchResult(True, score, gx + tw // 2, gy + th // 2, (gx, gy, tw, th))
                 )
 
-        # 按置信度降序执行 NMS 去重（同一个金币格子内距离 < 25px 仅保留最高分框）
+        # 按置信度降序执行 NMS 去重（同一个金币格子内仅保留最高分框）
         candidates.sort(key=lambda m: m.score, reverse=True)
         selected: List[MatchResult] = []
         for cand in candidates:
             if all(
-                abs(cand.center_x - s.center_x) > 25 or abs(cand.center_y - s.center_y) > 25
+                abs(cand.center_x - s.center_x) > min_dist or abs(cand.center_y - s.center_y) > min_dist
                 for s in selected
             ):
                 selected.append(cand)
@@ -407,7 +527,7 @@ class ImageMatcher:
 
     def find_sell_button(self, frame: np.ndarray) -> MatchResult:
         """全窗口查找弹出的“出售”按钮"""
-        return self._match_best(frame, self.tpl_sell, ROI_FULL, THRESH_SELL)
+        return self._match_best(frame, self.get_tpl("sell"), ROI_FULL, THRESH_SELL)
 
 
 class GameController:
@@ -527,7 +647,10 @@ def run_automation(base_dir: str, cycles: int) -> None:
 
                 miss_refresh_streak = 0
                 refresh_count += 1
-                print(f"  [刷新] 未见诗怀雅，点击刷新按钮（第 {refresh_count} 次，置信度={refresh_btn.score:.3f}）")
+                print(
+                    f"  [刷新] 未见诗怀雅（{matcher.last_card_debug}），"
+                    f"点击刷新（第 {refresh_count} 次，按钮分={refresh_btn.score:.3f}）"
+                )
                 ctrl.click(refresh_btn.center_x, refresh_btn.center_y)
                 monitor.sleep(DELAY_AFTER_REFRESH)
 
@@ -638,15 +761,10 @@ def run_automation(base_dir: str, cycles: int) -> None:
         monitor.stop()
 
 
-def run_offline_self_test(base_dir: str, screenshot_name: str = "游戏截图.png") -> None:
-    """离线诊断模式：在参考截图上测试全部区域识别与置信度，并输出标注预览图"""
-    img_path = os.path.join(base_dir, screenshot_name)
-    frame = imread_unicode(img_path)
-    matcher = ImageMatcher(base_dir)
+def _diagnose_frame(matcher: ImageMatcher, frame: np.ndarray, out_path: str, title: str) -> None:
+    """统一诊断并绘制各搜索区域和命中框（用于离线自检与实机调试）"""
     vis = frame.copy()
-
     fh, fw = frame.shape[:2]
-    # 绘制各搜索 ROI 区域边界（浅灰虚线框替代为细实线便于观测）
     roi_styles = [
         ("SHOP", ROI_SHOP, (255, 180, 0)),
         ("REFRESH", ROI_REFRESH, (0, 220, 220)),
@@ -665,42 +783,67 @@ def run_offline_self_test(base_dir: str, screenshot_name: str = "游戏截图.pn
     coins = matcher.find_all_coins(frame)
     sell = matcher.find_sell_button(frame)
 
-    print("=== 离线图像识别自检结果 ===")
-    print(f"1. 牌库诗怀雅: found={card.found}, score={card.score:.4f}, center=({card.center_x}, {card.center_y})")
+    print(f"=== {title} (画面={fw}x{fh}, 倍率={matcher.active_scale:.3f}) ===")
+    print(f"1. 牌库诗怀雅: found={card.found}, 详情=[{matcher.last_card_debug}], center=({card.center_x}, {card.center_y})")
     print(f"2. 刷新按钮  : found={refresh.found}, score={refresh.score:.4f}, center=({refresh.center_x}, {refresh.center_y})")
     print(f"3. 备战诗怀雅: found={bench.found}, score={bench.score:.4f}, center=({bench.center_x}, {bench.center_y})")
     print(f"4. 装备栏金币: count={len(coins)}, details={[(round(c.score, 4), (c.center_x, c.center_y)) for c in coins]}")
     print(f"5. 出售按钮  : found={sell.found}, score={sell.score:.4f}, center=({sell.center_x}, {sell.center_y})")
 
-    for label, res, col in [
-        ("Refresh", refresh, (0, 255, 255)),
-        ("Shihuaiya", bench, (255, 0, 255)),
+    for res, col in [
+        (card, (255, 180, 0)),
+        (refresh, (0, 255, 255)),
+        (bench, (255, 0, 255)),
+        (sell, (0, 128, 255)),
     ]:
         if res.found:
             x, y, w, h = res.box
             cv2.rectangle(vis, (x, y), (x + w, y + h), col, 2)
             cv2.circle(vis, (res.center_x, res.center_y), 3, (0, 0, 255), -1)
 
-    for idx, c in enumerate(coins, 1):
+    for c in coins:
         x, y, w, h = c.box
         cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 255, 0), 2)
         cv2.circle(vis, (c.center_x, c.center_y), 3, (0, 0, 255), -1)
 
-    out_path = os.path.join(base_dir, "debug_preview.png")
     ok, buf = cv2.imencode(".png", vis)
     if ok:
         buf.tofile(out_path)
         print(f"\n[完成] 已生成标注结果图: {out_path}")
 
 
+def run_offline_self_test(base_dir: str, screenshot_name: str = "游戏截图.png") -> None:
+    """离线诊断模式：在参考截图上测试全部区域识别与置信度"""
+    frame = imread_unicode(os.path.join(base_dir, screenshot_name))
+    matcher = ImageMatcher(base_dir)
+    matcher.calibrate_scale(frame.shape[1], frame.shape[0])
+    _diagnose_frame(matcher, frame, os.path.join(base_dir, "debug_preview.png"), "离线图像识别自检结果")
+
+
+def run_live_diagnostic(base_dir: str) -> None:
+    """实机诊断模式：抓取当前运行中的游戏画面，不点击鼠标，仅分析识别情况并保存 live_debug.png"""
+    enable_dpi_awareness()
+    matcher = ImageMatcher(base_dir)
+    hwnd, win_rect = find_emulator_window(matcher)
+    activate_window(hwnd)
+    time.sleep(0.3)
+
+    pil_img = pyautogui.screenshot(region=win_rect)
+    frame = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    _diagnose_frame(matcher, frame, os.path.join(base_dir, "live_debug.png"), "实机画面即时诊断结果")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="明日方舟卫戍协议诗怀雅刷金币自动脚本")
     parser.add_argument("--cycles", type=int, default=TARGET_CYCLES, help="运行轮数，默认 3")
     parser.add_argument("--test", action="store_true", help="使用游戏截图.png运行离线识别检测")
+    parser.add_argument("--live-test", action="store_true", help="抓取当前实机游戏窗口画面进行无操作识别诊断")
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     if args.test:
         run_offline_self_test(script_dir)
+    elif args.live_test:
+        run_live_diagnostic(script_dir)
     else:
         run_automation(script_dir, args.cycles)

@@ -46,6 +46,9 @@ python auto_shihuaiya.py --cycles 50
 
 # 使用内置“游戏截图.png”跑一次离线识别测试（生成带框标注的 debug_preview.png）
 python auto_shihuaiya.py --test
+
+# 直接抓取当前实机游戏窗口进行无操作识别诊断（或直接双击 诊断当前画面.bat）
+python auto_shihuaiya.py --live-test
 ```
 
 ---
@@ -90,6 +93,7 @@ python auto_shihuaiya.py --test
 | `auto_shihuaiya.py` | 主程序脚本（图像识别与模拟控制） |
 | `安装依赖.bat` | 一键安装 Python 运行依赖 |
 | `更新并运行.bat` | 自动拉取 Git 更新并启动脚本 |
+| `诊断当前画面.bat` | 一键抓取实机画面检测识别得分（不操作鼠标，排查问题用） |
 | `requirements.txt` | Python 依赖包列表 |
 | `*.png` | 默认模板图像及参考界面截图 `游戏截图.png` |
 | `推送更新.bat` | 仓库维护者一键提交推送脚本（普通用户无需使用） |
