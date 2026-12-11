@@ -58,10 +58,11 @@ python auto_shihuaiya.py --live-test
 仓库内置模板图基于约 **`833×491`** 尺寸的 MuMu 模拟器窗口截取。若因显示器缩放比例（DPI）或模拟器窗口尺寸不同导致无法识别，按以下步骤适配即可：
 
 1. 在项目根目录新建一个 **`local_images`** 文件夹（已被 `.gitignore` 忽略，更新代码时不会被覆盖）。
-2. 从你自己的游戏画面中截取以下 **6 张同名小图** 放入 `local_images/`：
+2. 从你自己的游戏画面中截取以下 **同名小图** 放入 `local_images/`：
    - `shihuaiya.png`（牌库中的诗怀雅卡牌）
    - `shuaxin.png`（右下角刷新按钮）
-   - `shihuaiya1.png`（备战席上的诗怀雅 Q 版小人）
+   - `shihuaiya1.png`（静止态备战席上的诗怀雅 Q 版小人）
+   - `shihuaiya_drag.png`（可选，按住金币拖动时脚下变绿的备战席诗怀雅小人）
    - `faguangjinbi.png`（装备栏发光金币）
    - `putongjinbi.png`（装备栏普通金币）
    - `chushou.png`（单击干员后弹出的出售按钮）

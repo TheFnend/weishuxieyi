@@ -36,7 +36,7 @@ THRESH_CARD_FACE = 0.63     # 牌库诗怀雅立绘核心区二次校验阈值
 THRESH_CARD_NAME = 0.62     # 牌库诗怀雅底部名字备用校验阈值
 THRESH_REFRESH = 0.70       # 刷新按钮阈值
 THRESH_BENCH_CHAR = 0.56    # 备战席诗怀雅小人核心区阈值（兼容待机动画和光柱）
-THRESH_BENCH_DRAG = 0.50    # 拖动金币过程中重新定位诗怀雅的阈值（兼容拖拽视角/特效变化）
+THRESH_BENCH_DRAG = 0.60    # 拖动金币过程中重新定位诗怀雅的阈值（兼容绿底/缩放变化，拦截杂兵干扰）
 THRESH_COIN = 0.65          # 金币（发光/普通）通用识别阈值
 THRESH_SELL = 0.72          # 出售按钮阈值
 
@@ -45,7 +45,7 @@ ROI_SHOP = (0.04, 0.66, 0.94, 1.00)     # 底部牌库商店区域（适当放�
 ROI_REFRESH = (0.76, 0.54, 1.00, 0.80)  # 右侧刷新按钮区域
 ROI_EQUIP = (0.30, 0.49, 0.79, 0.67)    # 备战席上方装备栏区域（金币区）
 ROI_BENCH = (0.06, 0.54, 0.84, 0.77)    # 备战席区域（静止态）
-ROI_BENCH_DRAG = (0.02, 0.42, 0.96, 0.94)  # 拖动金币时备战席扩大的安全搜索区域（兼容画面收起/展开位移）
+ROI_BENCH_DRAG = (0.03, 0.50, 0.94, 0.94)  # 拖动金币时备战席扩大的安全搜索区域（排除上方战场棋盘干扰）
 ROI_FULL = (0.00, 0.00, 1.00, 1.00)     # 全窗口区域（用于寻找弹出位置不固定的出售按钮）
 
 # 动作延迟参数（秒），针对安卓模拟器操作手感调优
@@ -254,12 +254,21 @@ class ImageMatcher:
         self.base_dir = base_dir
         self.has_custom_images = False
         self.active_scale = 1.0
+        self._last_drag_scale: Optional[float] = None
         self._scaled_cache: Dict[Tuple[str, float], np.ndarray] = {}
         self.last_card_debug: str = ""
 
         tpl_card = self._load_tpl("shihuaiya.png")
         tpl_refresh = self._load_tpl("shuaxin.png")
         tpl_char = self._load_tpl("shihuaiya1.png")
+        custom_drag = os.path.join(self.base_dir, "local_images", "shihuaiya_drag.png")
+        custom_char = os.path.join(self.base_dir, "local_images", "shihuaiya1.png")
+        if os.path.exists(custom_drag):
+            tpl_char_drag = self._load_tpl("shihuaiya_drag.png")
+        elif os.path.exists(custom_char):
+            tpl_char_drag = tpl_char
+        else:
+            tpl_char_drag = self._load_tpl("shihuaiya_drag.png", fallback="shihuaiya1.png")
         tpl_coin_glow = self._load_tpl("faguangjinbi.png")
         tpl_coin_normal = self._load_tpl("putongjinbi.png")
         tpl_sell = self._load_tpl("chushou.png")
@@ -275,8 +284,15 @@ class ImageMatcher:
         tpl_card_name = tpl_card[int(ch * 0.82):int(ch * 0.97), int(cw * 0.20):int(cw * 0.74)]
 
         bh, bw = tpl_char.shape[:2]
-        # 备战席 Q 版诗怀雅核心主体区域（裁掉外围木地板）
+        # 备战席静止态 Q 版诗怀雅核心主体区域（裁掉外围木地板）
         tpl_char_core = tpl_char[4:max(5, bh - 8), 6:max(7, bw - 6)]
+
+        dh, dw = tpl_char_drag.shape[:2]
+        # 拖动状态绿底小人纯人物核心区（避开左上角 III 徽标和四周亮绿色底边）
+        tpl_char_drag_core = tpl_char_drag[
+            int(dh * 0.08):max(int(dh * 0.08) + 8, int(dh * 0.72)),
+            int(dw * 0.20):max(int(dw * 0.20) + 8, int(dw * 0.92)),
+        ]
 
         self._base_tpls: Dict[str, np.ndarray] = {
             "card": tpl_card,
@@ -286,19 +302,28 @@ class ImageMatcher:
             "refresh_bottom": tpl_refresh_bottom,
             "char": tpl_char,
             "char_core": tpl_char_core,
+            "char_drag": tpl_char_drag,
+            "char_drag_core": tpl_char_drag_core,
             "coin_glow": tpl_coin_glow,
             "coin_normal": tpl_coin_normal,
             "sell": tpl_sell,
         }
 
-    def _load_tpl(self, filename: str) -> np.ndarray:
+    def _load_tpl(self, filename: str, fallback: Optional[str] = None) -> np.ndarray:
         """优先从 local_images 目录加载自定义模板，方便多设备同步代码时不覆盖各自截图"""
         custom_path = os.path.join(self.base_dir, "local_images", filename)
         if os.path.exists(custom_path):
             self.has_custom_images = True
             print(f"[模板] 使用本地自定义截图: local_images/{filename}")
             return imread_unicode(custom_path)
-        return imread_unicode(os.path.join(self.base_dir, filename))
+
+        default_path = os.path.join(self.base_dir, filename)
+        if os.path.exists(default_path):
+            return imread_unicode(default_path)
+
+        if fallback is not None:
+            return self._load_tpl(fallback)
+        return imread_unicode(default_path)
 
     def calibrate_scale(self, win_width: int, win_height: int) -> None:
         """根据实际游戏窗口尺寸自动计算模板缩放比例（若已使用 local_images 则固定 1.0）"""
@@ -493,26 +518,51 @@ class ImageMatcher:
 
     def find_bench_shihuaiya_while_dragging(self, frame: np.ndarray) -> MatchResult:
         """
-        在“按住金币拖动导致画面变动”状态下，扩大备战席区域并多尺度实时重定位诗怀雅。
-        先匹配当前倍率的核心主体，未命中时再试探拖拽变焦常见微调倍率。
+        在“按住金币拖动导致脚下变亮绿且画面变动”状态下，实时重定位备战席诗怀雅。
+        优先使用绿底专图 shihuaiya_drag.png（覆盖同倍率放大及从高分屏缩小的常见尺度），
+        并以静止图核心区作为补充兜底。
         """
-        scales = [self.active_scale]
-        for factor in (1.08, 0.92, 1.15, 0.85):
-            scales.append(self.active_scale * factor)
+        candidate_scales: List[float] = []
+        if self._last_drag_scale is not None:
+            candidate_scales.append(self._last_drag_scale)
+        for factor in (1.0, 0.46, 0.50, 0.85, 1.15, 0.65, 0.42):
+            s = round(self.active_scale * factor, 3)
+            if s not in candidate_scales:
+                candidate_scales.append(s)
 
         best_res = MatchResult(False, 0.0, 0, 0, (0, 0, 0, 0))
-        for s in scales:
-            core_res = self._match_best(frame, self.get_tpl("char_core", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
-            if core_res.found:
-                return core_res
-            if core_res.score > best_res.score:
-                best_res = core_res
+        for s in candidate_scales:
+            # 1) 完整绿底拖动图匹配
+            drag_full = self._match_best(frame, self.get_tpl("char_drag", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
+            if drag_full.score > best_res.score:
+                best_res = drag_full
+            if drag_full.score >= 0.72:
+                self._last_drag_scale = s
+                return drag_full
 
-            full_res = self._match_best(frame, self.get_tpl("char", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
-            if full_res.found:
-                return full_res
-            if full_res.score > best_res.score:
-                best_res = full_res
+            # 2) 纯人物核心区匹配（抗绿框边距及左上角 III 徽标遮挡）
+            drag_core = self._match_best(frame, self.get_tpl("char_drag_core", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
+            if drag_core.found:
+                # 核心区仅取上半身，落点稍微下移至人物躯干正中央
+                adj_y = drag_core.center_y + int(drag_core.box[3] * 0.14)
+                drag_core = MatchResult(True, drag_core.score, drag_core.center_x, adj_y, drag_core.box)
+            if drag_core.score > best_res.score:
+                best_res = drag_core
+            if drag_core.score >= 0.72:
+                self._last_drag_scale = s
+                return drag_core
+
+        if best_res.found:
+            return best_res
+
+        # 3) 若绿底尚未完全铺开，回退尝试静态核心模板多尺度
+        for factor in (1.0, 1.08, 0.92):
+            s = self.active_scale * factor
+            res = self._match_best(frame, self.get_tpl("char_core", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
+            if res.found:
+                return res
+            if res.score > best_res.score:
+                best_res = res
 
         return best_res
 
