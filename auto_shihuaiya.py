@@ -36,16 +36,19 @@ THRESH_CARD_FACE = 0.63     # 牌库诗怀雅立绘核心区二次校验阈值
 THRESH_CARD_NAME = 0.62     # 牌库诗怀雅底部名字备用校验阈值
 THRESH_REFRESH = 0.70       # 刷新按钮阈值
 THRESH_BENCH_CHAR = 0.56    # 备战席诗怀雅小人核心区阈值（兼容待机动画和光柱）
-THRESH_BENCH_DRAG = 0.60    # 拖动金币过程中重新定位诗怀雅的阈值（兼容绿底/缩放变化，拦截杂兵干扰）
+THRESH_BENCH_DRAG = 0.58    # 拖动金币过程中重新定位诗怀雅的阈值（兼容绿底/缩放变化，拦截杂兵干扰）
 THRESH_COIN = 0.65          # 金币（发光/普通）通用识别阈值
 THRESH_SELL = 0.72          # 出售按钮阈值
+
+# 拖动绿底核心区裁剪比例：(x0, y0, x1, y1)，用于避开左上角 III 与绿边，并在命中后精准反算整图正中心
+DRAG_CORE_RATIO = (0.18, 0.10, 0.92, 0.78)
 
 # 归一化搜索区域 ROI：(x_min, y_min, x_max, y_max)，均相对于游戏窗口宽高
 ROI_SHOP = (0.04, 0.66, 0.94, 1.00)     # 底部牌库商店区域（适当放宽防止侧边/底栏偏移漏卡）
 ROI_REFRESH = (0.76, 0.54, 1.00, 0.80)  # 右侧刷新按钮区域
 ROI_EQUIP = (0.30, 0.49, 0.79, 0.67)    # 备战席上方装备栏区域（金币区）
 ROI_BENCH = (0.06, 0.54, 0.84, 0.77)    # 备战席区域（静止态）
-ROI_BENCH_DRAG = (0.03, 0.50, 0.94, 0.94)  # 拖动金币时备战席扩大的安全搜索区域（排除上方战场棋盘干扰）
+ROI_BENCH_DRAG = (0.03, 0.50, 0.90, 0.84)  # 拖动金币时备战席扩大的安全搜索区域（排除战场与底栏干扰）
 ROI_FULL = (0.00, 0.00, 1.00, 1.00)     # 全窗口区域（用于寻找弹出位置不固定的出售按钮）
 
 # 动作延迟参数（秒），针对安卓模拟器操作手感调优
@@ -54,7 +57,7 @@ DELAY_AFTER_REFRESH = 0.40      # 点击刷新后等待牌面展开
 DELAY_DOUBLE_CLICK = 0.09       # 双击两次点击之间的间隔
 DELAY_AFTER_BUY_CHECK = 0.45    # 双击购买后检查牌位是否变空的等待时间
 DELAY_COIN_SYNTHESIS = 0.60     # 确认买入后额外等待金币掉落与 2 合 1 发光合成动画
-DELAY_DRAG_SETTLE = 0.25        # 按住金币轻移触发拖拽后，等待游戏画面变动完成
+DELAY_DRAG_SETTLE = 0.30        # 按住金币轻移触发拖拽后，等待游戏画面变动及绿底特效显示完成
 DELAY_AFTER_DRAG = 0.45         # 拖完松手后等待界面从拖拽态恢复正常及金币吸收完成
 DELAY_AFTER_CLICK_CHAR = 0.35   # 单击备战席诗怀雅后等待出售按钮弹出
 DELAY_AFTER_SELL = 0.45         # 点击出售按钮后等待卖出结算完成
@@ -257,6 +260,7 @@ class ImageMatcher:
         self._last_drag_scale: Optional[float] = None
         self._scaled_cache: Dict[Tuple[str, float], np.ndarray] = {}
         self.last_card_debug: str = ""
+        self.last_drag_debug: str = ""
 
         tpl_card = self._load_tpl("shihuaiya.png")
         tpl_refresh = self._load_tpl("shuaxin.png")
@@ -289,9 +293,10 @@ class ImageMatcher:
 
         dh, dw = tpl_char_drag.shape[:2]
         # 拖动状态绿底小人纯人物核心区（避开左上角 III 徽标和四周亮绿色底边）
+        x0, y0, x1, y1 = DRAG_CORE_RATIO
         tpl_char_drag_core = tpl_char_drag[
-            int(dh * 0.08):max(int(dh * 0.08) + 8, int(dh * 0.72)),
-            int(dw * 0.20):max(int(dw * 0.20) + 8, int(dw * 0.92)),
+            int(dh * y0):max(int(dh * y0) + 8, int(dh * y1)),
+            int(dw * x0):max(int(dw * x0) + 8, int(dw * x1)),
         ]
 
         self._base_tpls: Dict[str, np.ndarray] = {
@@ -516,11 +521,32 @@ class ImageMatcher:
             return core_res
         return self._match_best(frame, self.get_tpl("char"), ROI_BENCH, THRESH_BENCH_CHAR)
 
+    @staticmethod
+    def _restore_full_center(
+        res: MatchResult,
+        crop_ratio: Tuple[float, float, float, float],
+    ) -> MatchResult:
+        """根据裁剪子框匹配位置反推完整模板图片的精确框和正中心位置"""
+        bx, by, bw, bh = res.box
+        x0, y0, x1, y1 = crop_ratio
+        full_w = bw / (x1 - x0)
+        full_h = bh / (y1 - y0)
+        full_x = bx - full_w * x0
+        full_y = by - full_h * y0
+        cx = int(round(full_x + full_w * 0.50))
+        cy = int(round(full_y + full_h * 0.50))
+        return MatchResult(
+            res.found,
+            res.score,
+            cx,
+            cy,
+            (int(round(full_x)), int(round(full_y)), int(round(full_w)), int(round(full_h))),
+        )
+
     def find_bench_shihuaiya_while_dragging(self, frame: np.ndarray) -> MatchResult:
         """
         在“按住金币拖动导致脚下变亮绿且画面变动”状态下，实时重定位备战席诗怀雅。
-        优先使用绿底专图 shihuaiya_drag.png（覆盖同倍率放大及从高分屏缩小的常见尺度），
-        并以静止图核心区作为补充兜底。
+        所有子模板命中均自动换算为完整 shihuaiya_drag.png 图片的正中心坐标。
         """
         candidate_scales: List[float] = []
         if self._last_drag_scale is not None:
@@ -531,39 +557,47 @@ class ImageMatcher:
                 candidate_scales.append(s)
 
         best_res = MatchResult(False, 0.0, 0, 0, (0, 0, 0, 0))
+        best_tag = "无"
         for s in candidate_scales:
-            # 1) 完整绿底拖动图匹配
+            # 1) 完整绿底拖动图匹配（正中心即为整图中心）
             drag_full = self._match_best(frame, self.get_tpl("char_drag", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
             if drag_full.score > best_res.score:
                 best_res = drag_full
+                best_tag = f"绿底整图@{s:.2f}x"
             if drag_full.score >= 0.72:
                 self._last_drag_scale = s
+                self.last_drag_debug = f"绿底整图@{s:.2f}x"
                 return drag_full
 
-            # 2) 纯人物核心区匹配（抗绿框边距及左上角 III 徽标遮挡）
+            # 2) 纯人物核心区匹配（反算回整张 shihuaiya_drag.png 正中心，避免落偏到头部）
             drag_core = self._match_best(frame, self.get_tpl("char_drag_core", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
-            if drag_core.found:
-                # 核心区仅取上半身，落点稍微下移至人物躯干正中央
-                adj_y = drag_core.center_y + int(drag_core.box[3] * 0.14)
-                drag_core = MatchResult(True, drag_core.score, drag_core.center_x, adj_y, drag_core.box)
-            if drag_core.score > best_res.score:
-                best_res = drag_core
-            if drag_core.score >= 0.72:
+            drag_core_full = self._restore_full_center(drag_core, DRAG_CORE_RATIO)
+            if drag_core_full.score > best_res.score:
+                best_res = drag_core_full
+                best_tag = f"绿底核心@{s:.2f}x"
+            if drag_core_full.score >= 0.72:
                 self._last_drag_scale = s
-                return drag_core
+                self.last_drag_debug = f"绿底核心@{s:.2f}x"
+                return drag_core_full
 
         if best_res.found:
+            self.last_drag_debug = best_tag
             return best_res
 
-        # 3) 若绿底尚未完全铺开，回退尝试静态核心模板多尺度
-        for factor in (1.0, 1.08, 0.92):
-            s = self.active_scale * factor
-            res = self._match_best(frame, self.get_tpl("char_core", s), ROI_BENCH_DRAG, THRESH_BENCH_DRAG)
-            if res.found:
-                return res
-            if res.score > best_res.score:
-                best_res = res
+        # 3) 若绿底图均未命中（比如特殊过渡帧），仅在当前基准倍率做高阈值静态兜底防止微缩杂块误触
+        bh, bw = self._base_tpls["char"].shape[:2]
+        static_ratio = (6.0 / bw, 4.0 / bh, max(7, bw - 6) / float(bw), max(5, bh - 8) / float(bh))
+        static_thresh = max(THRESH_BENCH_DRAG, 0.62)
+        raw_res = self._match_best(frame, self.get_tpl("char_core", self.active_scale), ROI_BENCH_DRAG, static_thresh)
+        res = self._restore_full_center(raw_res, static_ratio)
+        if res.score > best_res.score:
+            best_res = res
+            best_tag = f"静态兜底@{self.active_scale:.2f}x"
+        if res.found:
+            self.last_drag_debug = best_tag
+            return res
 
+        self.last_drag_debug = f"{best_tag}(最高分={best_res.score:.3f})"
         return best_res
 
     def find_all_coins(self, frame: np.ndarray) -> List[MatchResult]:
@@ -684,11 +718,13 @@ class GameController:
                 dst_x, dst_y = located.center_x, located.center_y
                 dx, dy = dst_x - fallback_dst[0], dst_y - fallback_dst[1]
                 print(
-                    f"    [重定位] 拖动状态识别到诗怀雅新位置: ({dst_x}, {dst_y}) "
-                    f"| 置信度={located.score:.3f} | 位移=({dx:+d}, {dy:+d})"
+                    f"    [重定位] 拖动状态识别到诗怀雅中间位置: ({dst_x}, {dst_y}) "
+                    f"| 来源={matcher.last_drag_debug} | 置信度={located.score:.3f} | 位移=({dx:+d}, {dy:+d})"
                 )
             else:
-                print(f"    [重定位] 拖动中未检出新坐标，回退使用拖前位置: ({dst_x}, {dst_y})")
+                print(
+                    f"    [重定位] 拖动中未检出新坐标[{matcher.last_drag_debug}]，回退使用拖前位置: ({dst_x}, {dst_y})"
+                )
 
             sx2, sy2 = self._to_screen(dst_x, dst_y)
             pyautogui.moveTo(sx2, sy2, duration=0.22)
