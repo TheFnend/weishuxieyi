@@ -23,7 +23,7 @@
 
 - **方式 A：Git 克隆（推荐，后续可一键同步作者更新）**
   ```powershell
-  git clone https://github.com/你的用户名/仓库名.git
+  git clone https://github.com/TheFnend/weishuxieyi.git
   ```
 - **方式 B：直接下载压缩包（免装 Git）**
   - 点击仓库页面右上角绿色按钮 **`<> Code` → `Download ZIP`**，下载后解压到纯英文路径文件夹中。
