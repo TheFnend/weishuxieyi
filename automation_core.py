@@ -1001,6 +1001,14 @@ def _diagnose_frame(
         log_fn(f"[完成] 已生成标注预览图: {out_path}")
 
 
+def format_duration(seconds: float) -> str:
+    """将秒数格式化为 HH:MM:SS 文本"""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
 def run_diagnostic(
     base_dir: str,
     config: RunConfig,
@@ -1008,6 +1016,7 @@ def run_diagnostic(
     log_fn: Callable[[str], None],
 ) -> None:
     """运行离线参考图自检或实机无操作诊断"""
+    t0 = time.monotonic()
     matcher = UnifiedMatcher(base_dir, config, log_fn)
     if live:
         hwnd, win_rect = find_emulator_window(matcher, log_fn)
@@ -1020,6 +1029,7 @@ def run_diagnostic(
         frame = imread_unicode(os.path.join(base_dir, "游戏截图.png"))
         matcher.calibrate_scale(frame.shape[1], frame.shape[0])
         _diagnose_frame(matcher, config, frame, os.path.join(base_dir, "debug_preview.png"), "离线参考图自检", log_fn)
+    log_fn(f"[计时] 本次诊断耗时：{time.monotonic() - t0:.2f}s")
 
 
 def run_unified_automation(
@@ -1028,6 +1038,7 @@ def run_unified_automation(
     stop_ctrl: StopController,
     log_fn: Callable[[str], None],
     stats_fn: Callable[[Dict[str, int], int, int], None],
+    time_stats_fn: Optional[Callable[[float, Dict[str, float]], None]] = None,
 ) -> str:
     """
     执行统一自动化任务主循环。
@@ -1080,7 +1091,42 @@ def run_unified_automation(
 
     total_refresh = 0
     bought_total = 0
-    stats_fn(dict(counts), bought_total, total_refresh)
+    op_durations: Dict[str, List[float]] = {k: [] for k in counts}
+    run_start_mono: Optional[float] = None
+    start_wall: str = ""
+
+    def _calc_avg_map() -> Dict[str, float]:
+        return {k: (sum(vs) / len(vs)) for k, vs in op_durations.items() if vs}
+
+    def _emit_stats() -> None:
+        stats_fn(dict(counts), bought_total, total_refresh)
+        if time_stats_fn is not None:
+            elapsed = (time.monotonic() - run_start_mono) if run_start_mono is not None else 0.0
+            time_stats_fn(elapsed, _calc_avg_map())
+
+    def _print_summary() -> None:
+        if run_start_mono is None:
+            return
+        total_sec = time.monotonic() - run_start_mono
+        end_wall = time.strftime("%H:%M:%S")
+        avg_overall = (total_sec / bought_total) if bought_total > 0 else 0.0
+        avg_map = _calc_avg_map()
+        log_fn("\n========== 本次运行时间与统计汇总 ==========")
+        log_fn(f"  开始时间：{start_wall}  |  结束时间：{end_wall}")
+        log_fn(f"  总耗时  ：{format_duration(total_sec)}（{total_sec:.1f} 秒）")
+        log_fn(f"  合计处理：{bought_total} 次  |  累计刷新：{total_refresh} 次")
+        if bought_total > 0:
+            log_fn(f"  平均每轮：{avg_overall:.2f} 秒/次（含刷牌等待）")
+        for k, v in counts.items():
+            if k in avg_map:
+                log_fn(f"    · {k}：{v} 次（单次动作均耗时 {avg_map[k]:.2f}s）")
+            else:
+                log_fn(f"    · {k}：{v} 次")
+        log_fn("============================================")
+        if time_stats_fn is not None:
+            time_stats_fn(total_sec, avg_map)
+
+    _emit_stats()
 
     def pick_next_combo(targets: List[Tuple[str, str, str, MatchResult]]):
         money = [t for t in targets if t[2] == "money"]
@@ -1127,7 +1173,8 @@ def run_unified_automation(
                 return False
         return True
 
-    def process_money(res: MatchResult) -> None:
+    def process_money(res: MatchResult) -> float:
+        t_op = time.monotonic()
         ensure_bought("诗怀雅", "sh_card", res, strict_raise=True)
         log_fn("  [定位] 等待诗怀雅落位及金币合成动画完成...")
         stop_ctrl.sleep(DELAY_COIN_SYNTHESIS)
@@ -1189,9 +1236,12 @@ def run_unified_automation(
         tx = latest.center_x if latest is not None else char_res.center_x
         ty = latest.center_y if latest is not None else char_res.center_y
         click_sell("诗怀雅", tx, ty, frame)
-        log_fn("  [完成] 已买入并出售 诗怀雅")
+        cost = time.monotonic() - t_op
+        log_fn(f"  [完成] 已买入并出售 诗怀雅（动作耗时 {cost:.1f}s）")
+        return cost
 
-    def process_stack(cn: str, stem: str, res: MatchResult) -> None:
+    def process_stack(cn: str, stem: str, res: MatchResult) -> float:
+        t_op = time.monotonic()
         ensure_bought(cn, f"stk_card:{stem}", res, strict_raise=True)
         stop_ctrl.sleep(DELAY_AFTER_BUY_STK)
         bench_res: Optional[MatchResult] = None
@@ -1206,14 +1256,17 @@ def run_unified_automation(
             raise RuntimeError(f"买下 {cn} 后未能在备战席识别到（可能费用不足/备战席已满/模板不匹配）。")
         log_fn(f"  [备战席] 定位到 {cn}（置信度={bench_res.score:.3f}, 坐标=({bench_res.center_x}, {bench_res.center_y})）")
         click_sell(cn, bench_res.center_x, bench_res.center_y, frame)
-        log_fn(f"  [完成] 已买入并出售 {cn}")
+        cost = time.monotonic() - t_op
+        log_fn(f"  [完成] 已买入并出售 {cn}（动作耗时 {cost:.1f}s）")
+        return cost
 
-    def process_item(cn: str, res: MatchResult) -> bool:
+    def process_item(cn: str, res: MatchResult) -> Optional[float]:
+        t_op = time.monotonic()
         assert config.selected_item is not None and config.selected_target is not None
         tgt_name = config.selected_target.name
         if not ensure_bought(cn, "item_card", res, strict_raise=False):
             log_fn(f"  [警告] 双击 {cn} 后卡牌仍在（可能费用不足），跳过本次。")
-            return False
+            return None
 
         log_fn(f"  [定位] 等待 {cn} 进入装备栏...")
         stop_ctrl.sleep(DELAY_ITEM_SETTLE)
@@ -1253,8 +1306,9 @@ def run_unified_automation(
             DELAY_ITEM_DRAG_SETTLE, drop_ratio, log_fn, tgt_name,
         )
         stop_ctrl.sleep(DELAY_AFTER_DRAG)
-        log_fn(f"  [完成] 已买入 {cn} 并拖到 {tgt_name}（落点=({final_x}, {final_y})）")
-        return True
+        cost = time.monotonic() - t_op
+        log_fn(f"  [完成] 已买入 {cn} 并拖到 {tgt_name}（落点=({final_x}, {final_y})，动作耗时 {cost:.1f}s）")
+        return cost
 
     def do_refresh(frame: np.ndarray, wait_tip: str, refresh_count: int, miss_streak: int) -> Tuple[int, int]:
         nonlocal total_refresh
@@ -1270,7 +1324,7 @@ def run_unified_automation(
             return refresh_count, miss_streak
         refresh_count += 1
         total_refresh += 1
-        stats_fn(dict(counts), bought_total, total_refresh)
+        _emit_stats()
         log_fn(f"  [刷新] {wait_tip}（{matcher.last_shop_debug}）-> 刷新第 {refresh_count} 次 (按钮分={refresh_btn.score:.3f})")
         ctrl.click(refresh_btn.center_x, refresh_btn.center_y)
         stop_ctrl.sleep(DELAY_AFTER_REFRESH)
@@ -1284,6 +1338,9 @@ def run_unified_automation(
 
     try:
         stop_ctrl.sleep(DELAY_BEFORE_START)
+        run_start_mono = time.monotonic()
+        start_wall = time.strftime("%H:%M:%S")
+        _emit_stats()
 
         if use_alternate:
             next_kind = config.first_kind if config.first_kind in ("item", "money") else "item"
@@ -1310,14 +1367,17 @@ def run_unified_automation(
                 cn, _stem, kind, res = found_tuple
                 log_fn(f"  [发现] {cn} 置信度={res.score:.3f}@{res.scale:.2f} 坐标=({res.center_x}, {res.center_y})")
                 if kind == "money":
-                    process_money(res)
+                    cost = process_money(res)
                     counts[cn] += 1
+                    op_durations[cn].append(cost)
                     bought_total += 1
                     next_kind = "item"
                     item_fail_streak = 0
                 else:
-                    if process_item(cn, res):
+                    cost = process_item(cn, res)
+                    if cost is not None:
                         counts[cn] += 1
+                        op_durations[cn].append(cost)
                         bought_total += 1
                         next_kind = "money"
                         item_fail_streak = 0
@@ -1325,7 +1385,7 @@ def run_unified_automation(
                         item_fail_streak += 1
                         if item_fail_streak >= MAX_ITEM_BUY_FAIL_STREAK:
                             raise RuntimeError(f"连续 {MAX_ITEM_BUY_FAIL_STREAK} 次未能成功买下 {cn}（可能费用不足），已安全停止。")
-                stats_fn(dict(counts), bought_total, total_refresh)
+                _emit_stats()
         else:
             round_no = 0
             while config.cycles <= 0 or bought_total < config.cycles:
@@ -1346,19 +1406,23 @@ def run_unified_automation(
                     cn, stem, kind, res = pick_next_combo(targets)
                     log_fn(f"  [发现] {cn}({kind}) 置信度={res.score:.3f}@{res.scale:.2f} 坐标=({res.center_x}, {res.center_y})")
                     if kind == "money":
-                        process_money(res)
+                        cost = process_money(res)
                         counts[cn] += 1
+                        op_durations[cn].append(cost)
                         bought_total += 1
                     elif kind == "stack":
-                        process_stack(cn, stem, res)
+                        cost = process_stack(cn, stem, res)
                         counts[cn] += 1
+                        op_durations[cn].append(cost)
                         bought_total += 1
                     elif kind == "item":
-                        if not process_item(cn, res):
+                        cost = process_item(cn, res)
+                        if cost is None:
                             raise RuntimeError(f"双击 {cn} 后未能买下（可能费用不足），已安全停止。")
                         counts[cn] += 1
+                        op_durations[cn].append(cost)
                         bought_total += 1
-                    stats_fn(dict(counts), bought_total, total_refresh)
+                    _emit_stats()
                     if config.cycles > 0 and bought_total >= config.cycles:
                         break
                     frame = ctrl.capture_window()
@@ -1375,3 +1439,5 @@ def run_unified_automation(
     except Exception as exc:
         log_fn(f"\n[错误] 脚本暂停运行：{exc}")
         return "error"
+    finally:
+        _print_summary()

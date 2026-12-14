@@ -218,6 +218,13 @@ class AutomationGUI:
         self.worker: Optional[threading.Thread] = None
         self.stop_ctrl: Optional[core.StopController] = None
         self.is_running = False
+        self._is_automating = False
+        self._run_start_mono: Optional[float] = None
+        self._last_elapsed_sec: float = 0.0
+        self._last_counts: Dict[str, int] = {}
+        self._last_bought: int = 0
+        self._last_refreshes: int = 0
+        self._last_avg_map: Dict[str, float] = {}
         self._did_minimize = False
 
         # 数据列表（含动态新增项）
@@ -470,16 +477,27 @@ class AutomationGUI:
 
         summary_bar = tk.Frame(b_stat, bg="#FFFFFF")
         summary_bar.pack(fill="x", pady=(0, 6))
+        summary_bar.columnconfigure((0, 1), weight=1, uniform="stat_badge")
         self.total_bought_lbl = tk.Label(
             summary_bar, text="合计处理：0 次", bg="#EFF6FF", fg="#1D4ED8",
-            font=("Microsoft YaHei UI", 10, "bold"), padx=10, pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"), padx=10, pady=4, anchor="w",
         )
-        self.total_bought_lbl.pack(side="left", padx=(0, 8))
+        self.total_bought_lbl.grid(row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 4))
         self.total_refresh_lbl = tk.Label(
             summary_bar, text="累计刷新：0 次", bg="#F3F4F6", fg="#374151",
-            font=("Microsoft YaHei UI", 10, "bold"), padx=10, pady=4,
+            font=("Microsoft YaHei UI", 9, "bold"), padx=10, pady=4, anchor="w",
         )
-        self.total_refresh_lbl.pack(side="left")
+        self.total_refresh_lbl.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=(0, 4))
+        self.elapsed_lbl = tk.Label(
+            summary_bar, text="已运行：00:00:00", bg="#ECFDF5", fg="#047857",
+            font=("Microsoft YaHei UI", 9, "bold"), padx=10, pady=4, anchor="w",
+        )
+        self.elapsed_lbl.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+        self.avg_time_lbl = tk.Label(
+            summary_bar, text="均耗时：--", bg="#FFFBEB", fg="#B45309",
+            font=("Microsoft YaHei UI", 9, "bold"), padx=10, pady=4, anchor="w",
+        )
+        self.avg_time_lbl.grid(row=1, column=1, sticky="ew", padx=(4, 0))
 
         self.stat_detail_lbl = tk.Label(
             b_stat, text="暂未启动", bg="#FFFFFF", fg="#4B5563",
@@ -843,8 +861,17 @@ class AutomationGUI:
             return
 
         self._set_running_ui(True, "● 运行中", "#059669")
+        self._is_automating = True
+        self._run_start_mono = None
+        self._last_elapsed_sec = 0.0
+        self._last_counts = {}
+        self._last_bought = 0
+        self._last_refreshes = 0
+        self._last_avg_map = {}
         self.total_bought_lbl.configure(text="合计处理：0 次")
         self.total_refresh_lbl.configure(text="累计刷新：0 次")
+        self.elapsed_lbl.configure(text="已运行：00:00:00")
+        self.avg_time_lbl.configure(text="均耗时：--")
         self._append_log(f"\n[{time.strftime('%H:%M:%S')}] 启动任务...")
 
         self._did_minimize = bool(self.minimize_var.get())
@@ -865,6 +892,7 @@ class AutomationGUI:
                     self.stop_ctrl,  # type: ignore[arg-type]
                     lambda msg: self.msg_queue.put(("log", msg)),
                     lambda counts, bought, refreshes: self.msg_queue.put(("stats", (counts, bought, refreshes))),
+                    time_stats_fn=lambda elapsed, avg_map: self.msg_queue.put(("time_stats", (elapsed, avg_map))),
                 )
             except Exception as exc:
                 self.msg_queue.put(("log", f"\n[错误] 启动失败：{exc}"))
@@ -917,7 +945,7 @@ class AutomationGUI:
             tag = "err"
         elif "[警告]" in msg or "[提示]" in msg:
             tag = "warn"
-        elif "[完成]" in msg:
+        elif "[完成]" in msg or "[计时]" in msg:
             tag = "ok"
         elif "[发现]" in msg or "[二次定位]" in msg:
             tag = "hit"
@@ -940,6 +968,24 @@ class AutomationGUI:
         except Exception as exc:
             messagebox.showerror("错误", f"无法打开目录：{exc}", parent=self.root)
 
+    def _render_stats_detail(self) -> None:
+        if not self._last_counts:
+            return
+        parts: List[str] = []
+        for k, v in self._last_counts.items():
+            if k in self._last_avg_map:
+                parts.append(f"{k}：{v} 次 (均 {self._last_avg_map[k]:.1f}s)")
+            else:
+                parts.append(f"{k}：{v} 次")
+        self.stat_detail_lbl.configure(text="  |  ".join(parts))
+
+    def _update_time_badges(self, elapsed_sec: float) -> None:
+        self.elapsed_lbl.configure(text=f"已运行：{core.format_duration(elapsed_sec)}")
+        if self._last_bought > 0 and elapsed_sec > 0:
+            self.avg_time_lbl.configure(text=f"均耗时：{elapsed_sec / self._last_bought:.1f}s/次")
+        else:
+            self.avg_time_lbl.configure(text="均耗时：--")
+
     def _poll_queue(self) -> None:
         while True:
             try:
@@ -951,12 +997,26 @@ class AutomationGUI:
                 self._append_log(str(payload))
             elif kind == "stats":
                 counts, bought, refreshes = payload
+                self._last_counts = dict(counts)
+                self._last_bought = bought
+                self._last_refreshes = refreshes
                 self.total_bought_lbl.configure(text=f"合计处理：{bought} 次")
                 self.total_refresh_lbl.configure(text=f"累计刷新：{refreshes} 次")
-                parts = [f"{k}：{v} 次" for k, v in counts.items()]
-                self.stat_detail_lbl.configure(text="  |  ".join(parts) if parts else "无")
+                self._render_stats_detail()
+            elif kind == "time_stats":
+                elapsed, avg_map = payload
+                self._last_elapsed_sec = float(elapsed)
+                self._last_avg_map = dict(avg_map)
+                if self._is_automating and elapsed > 0 and self._run_start_mono is None:
+                    self._run_start_mono = time.monotonic() - self._last_elapsed_sec
+                self._update_time_badges(self._last_elapsed_sec)
+                self._render_stats_detail()
             elif kind == "done":
                 state = str(payload)
+                self._is_automating = False
+                self._run_start_mono = None
+                if state != "diag_ok":
+                    self._update_time_badges(self._last_elapsed_sec)
                 if state == "completed":
                     self._set_running_ui(False, "● 已完成", "#2563EB")
                 elif state == "stopped":
@@ -974,7 +1034,11 @@ class AutomationGUI:
                     except Exception:
                         pass
 
-        self.root.after(80, self._poll_queue)
+        # 运行期间每秒实时刷新计时器显示
+        if self._is_automating and self._run_start_mono is not None:
+            self._update_time_badges(time.monotonic() - self._run_start_mono)
+
+        self.root.after(100, self._poll_queue)
 
     def _on_close(self) -> None:
         try:
